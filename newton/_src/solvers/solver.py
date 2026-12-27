@@ -16,7 +16,7 @@ from typing import Any, ClassVar
 import numpy as np
 import warp as wp
 
-from ..core.reset import normalize_reset_world_mask
+from ..core.reset import normalize_reset_world_mask, reset_world_selected
 from ..exceptions import NewtonWarning
 from ..geometry import ParticleFlags
 from ..sim import (
@@ -30,6 +30,7 @@ from ..sim import (
     ShapeFrictionMode,
     State,
     StateFlags,
+    eval_fk,
 )
 from ..sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT
 from ..utils.deprecation import external_stacklevel
@@ -224,6 +225,19 @@ def _update_effective_inv_mass_inertia(
         eff_inv_inertia[tid] = model_inv_inertia[tid]
 
 
+@wp.kernel
+def _select_world_articulations(
+    world_mask: wp.array[wp.bool],
+    world_count: int,
+    articulation_world: wp.array[wp.int32],
+    # outputs
+    articulation_mask: wp.array[wp.bool],
+):
+    """Select the articulations whose world a ``(world_count + 1,)`` world mask selects."""
+    tid = wp.tid()
+    articulation_mask[tid] = reset_world_selected(articulation_world[tid], world_mask, world_count)
+
+
 @dataclass(frozen=True)
 class _ObservableField:
     """Immutable allocation metadata stored on a dataclass field."""
@@ -328,6 +342,12 @@ class SolverBase:
         of a configured solver. Use that set for iteration or requesting all
         supported observables; the namespace itself is not iterable.
 
+        Kinds fall into two categories. A *step observable* describes the
+        :meth:`SolverBase.step` that produced it. A *state observable* describes
+        a state: the ``state_out`` a step leaves behind, or the state passed to
+        :meth:`SolverBase.forward`; see :ref:`state_observables`. Kinds are step
+        observables unless documented otherwise.
+
         See :ref:`solver_observables` for request and extension examples.
 
         .. experimental::
@@ -336,16 +356,31 @@ class SolverBase:
         """
 
         BODY_QDD = "body_qdd"
-        """Rigid-body spatial accelerations."""
+        """Rigid-body spatial accelerations; a step observable."""
 
         BODY_PARENT_F = "body_parent_f"
-        """Incoming parent-joint wrenches on rigid bodies."""
+        """Incoming parent-joint wrenches on rigid bodies; a step observable."""
 
         CONTACT_F = "contact_f"
-        """Spatial contact forces aligned with a :class:`~newton.Contacts` container."""
+        """Spatial contact forces aligned with a :class:`~newton.Contacts` container; a step observable."""
 
         SOLVER_RESIDUAL = "solver_residual"
-        """Per-world convergence residual of the most recent step; see :ref:`solver_residual_observable`."""
+        """Per-world convergence residual of the most recent step; a step observable.
+
+        See :ref:`solver_residual_observable`.
+        """
+
+        MASS_MATRIX = "mass_matrix"
+        """Joint-space mass matrix of each articulation, with armature; a state observable.
+
+        See :attr:`SolverBase.Observables.mass_matrix` for its layout.
+        """
+
+        GENERALIZED_BIAS = "generalized_bias"
+        """Generalized bias forces ``C(q, q_dot)*q_dot + g(q)``; a state observable.
+
+        See :attr:`SolverBase.Observables.generalized_bias` for its convention.
+        """
 
         def __init_subclass__(cls, **kwargs: Any) -> None:
             """Reject invalid or conflicting kind declarations when a subclass is defined."""
@@ -378,7 +413,8 @@ class SolverBase:
 
         Allocate a container once with :meth:`SolverBase.observables`, then pass
         that same container as ``observables=`` to the allocating solver's
-        :meth:`SolverBase.step` on each step that needs diagnostics. The solver
+        :meth:`SolverBase.step` on each step that needs diagnostics, and to
+        :meth:`SolverBase.forward` to refresh state observables. The solver
         writes requested results into the existing arrays during each such call;
         allocation alone does not register them for automatic updates.
 
@@ -456,6 +492,42 @@ class SolverBase:
         convergence. Each solver documents its definition and units; values are
         comparable only within one solver configuration. See
         :ref:`solver_residual_observable`.
+        """
+
+        mass_matrix: wp.array3d[wp.float32] | None = field(  # noqa: RUF009
+            dtype=wp.float32, frequency=Model.AttributeFrequency.ARTICULATION
+        )
+        """Joint-space mass matrix ``M(q)`` of each articulation [kg, kg·m, or kg·m², depending on the
+        joint types of the row and column DOFs], shape
+        ``(articulation_count, max_dofs_per_articulation, max_dofs_per_articulation)``.
+
+        A state observable: it describes the ``state_out`` a :meth:`SolverBase.step`
+        leaves behind, or the state passed to :meth:`SolverBase.forward`. It has the
+        layout of the ``H`` output of :func:`~newton.eval_mass_matrix`: rows and
+        columns use articulation-local DOF indices, counted from the first DOF of the
+        articulation, and entries beyond an articulation's DOF count are zero. A free
+        body's articulation has a single 6x6 block.
+
+        :attr:`Model.joint_armature <newton.Model.joint_armature>` is included on the
+        diagonal. Solver-specific additions are excluded, such as implicit-drive
+        stiffness terms or the large armature some solvers assign to kinematic DOFs.
+        """
+
+        generalized_bias: wp.array[wp.float32] | None = field(  # noqa: RUF009
+            dtype=wp.float32, frequency=Model.AttributeFrequency.JOINT_DOF
+        )
+        """Generalized bias forces ``C(q, q_dot)*q_dot + g(q)`` [N or N·m, depending on joint type],
+        shape ``(joint_dof_count,)``.
+
+        A state observable: it describes the ``state_out`` a :meth:`SolverBase.step`
+        leaves behind, or the state passed to :meth:`SolverBase.forward`. Entries
+        follow the flat DOF order of :attr:`State.joint_qd <newton.State.joint_qd>`.
+        The value equals ``gravity_force + coriolis_force`` of
+        :func:`~newton.eval_inverse_dynamics_passive`, the bias term of the
+        manipulator equation ``tau = M(q)*q_ddot + C(q, q_dot)*q_dot + g(q)``. It excludes
+        :attr:`Control.joint_f <newton.Control.joint_f>`,
+        :attr:`State.body_f <newton.State.body_f>`, passive joint springs and
+        dampers, drives, joint limits and contacts.
         """
 
         _kinds: frozenset[str] = dataclass_field(default_factory=frozenset, init=False, repr=False)
@@ -661,6 +733,9 @@ class SolverBase:
     """
 
     _module_options_revision = 0
+
+    # Articulation mask scratch of the default forward(), allocated on its first masked call.
+    _fk_articulation_mask: wp.array[wp.bool] | None = None
 
     SUPPORTED_OBSERVABLES: ClassVar[frozenset[str]] = frozenset()
     """Names of observables supported by this solver class.
@@ -998,10 +1073,7 @@ class SolverBase:
         """
         if observables is None:
             return
-        if not isinstance(observables, self.Observables):
-            raise TypeError(f"'observables' must be an instance of {self.Observables.__name__}.")
-        if observables._solver is not self:
-            raise ValueError("Solver observables must be passed to the solver instance that allocated them.")
+        self._validate_observables_owner(observables)
         contact_fields = observables._contact_fields()
         if not contact_fields:
             return
@@ -1022,14 +1094,26 @@ class SolverBase:
         self._validate_native_contact_export(observables, contacts)
         observables._contact_layouts.update(dict.fromkeys(contact_fields, contacts))
 
+    def _validate_observables_owner(self, observables: SolverBase.Observables) -> None:
+        """Check that ``observables`` has this solver's container type and was allocated by this solver."""
+        if not isinstance(observables, self.Observables):
+            raise TypeError(f"'observables' must be an instance of {self.Observables.__name__}.")
+        if observables._solver is not self:
+            raise ValueError("Solver observables must be passed to the solver instance that allocated them.")
+
     def _observable_shape(self, kind: str, rows: int) -> tuple[int, ...]:
         """Return the array shape allocated for observable ``kind``.
 
         ``rows`` follows the field's declared frequency. Solvers override this
         hook to add trailing or leading dimensions that depend on their
-        configuration, such as an iteration axis; the default is ``(rows,)``.
+        configuration, such as an iteration axis; the default is ``(rows,)``,
+        except :attr:`ObservableKind.MASS_MATRIX`, which adds two
+        ``max_dofs_per_articulation`` axes. Overrides delegate other kinds to
+        ``super()``.
         """
-        del kind
+        if kind == SolverBase.ObservableKind.MASS_MATRIX:
+            dofs = self.model.max_dofs_per_articulation
+            return (rows, dofs, dofs)
         return (rows,)
 
     def _validate_native_contact_export(self, observables: SolverBase.Observables, contacts: Contacts) -> None:
@@ -1310,8 +1394,107 @@ class SolverBase:
             contacts: The contact information.
             dt: The time step (typically in seconds).
             observables: Optional solver observable arrays allocated by :meth:`observables`.
+                Requested step observables describe this step. Requested state
+                observables, such as :attr:`ObservableKind.MASS_MATRIX`, describe
+                ``state_out`` when the call returns; see :meth:`forward` for the
+                calls they require after external state or model edits.
         """
         raise NotImplementedError()
+
+    def forward(
+        self,
+        state: State,
+        observables: SolverBase.Observables | None = None,
+        *,
+        world_mask: wp.array[wp.bool] | None = None,
+    ) -> None:
+        """Bring ``state`` and the state observables up to date without advancing time.
+
+        Updates, for ``state``, everything a :meth:`step` leaves describing its
+        ``state_out``:
+
+        * :attr:`State.body_q <newton.State.body_q>` and
+          :attr:`State.body_qd <newton.State.body_qd>`, from
+          :attr:`State.joint_q <newton.State.joint_q>` and
+          :attr:`State.joint_qd <newton.State.joint_qd>`;
+        * the state observables requested by ``observables``, such as
+          :attr:`ObservableKind.MASS_MATRIX` and :attr:`ObservableKind.GENERALIZED_BIAS`;
+        * any internal data the solver carries into its next :meth:`step`.
+
+        Step observables in ``observables``, such as :attr:`ObservableKind.CONTACT_F`,
+        are left unchanged, so no contacts are needed.
+
+        With state observables requested, a solver may carry work from the end of
+        one step into the next. Call :meth:`forward` before the next :meth:`step`:
+
+        * after any external write to a :class:`~newton.State`, such as
+          ``joint_q``, ``joint_qd`` or the targets of kinematic bodies;
+        * after :meth:`notify_model_changed`.
+
+        The first :meth:`step` after construction needs no prior call.
+
+        The default implementation validates ``observables`` and evaluates
+        :func:`~newton.eval_fk` for the articulations of the selected worlds.
+        Solvers that support state observables or carry other data across steps
+        override it.
+
+        Like :meth:`step` with state observables requested, this method neither
+        synchronizes with the host nor allocates memory in steady state, so it
+        can be captured in a CUDA graph.
+
+        Args:
+            state: State to update in place. Its ``joint_q`` and ``joint_qd`` are
+                the inputs.
+            observables: Optional container allocated by this solver with
+                :meth:`observables`.
+            world_mask: Optional boolean mask of shape ``(world_count + 1,)``
+                selecting the worlds to update, as in :meth:`reset`. The final
+                entry selects global entities whose world is ``-1``. If ``None``,
+                all worlds are updated. Unselected worlds keep their state,
+                observables and carried solver data, which stay valid as long
+                as their state was not edited since their last :meth:`step` or
+                :meth:`forward`.
+
+        Raises:
+            TypeError: If ``observables`` has an incompatible type or ``world_mask``
+                is not a bool Warp array.
+            ValueError: If ``observables`` was allocated by another solver or
+                ``world_mask`` has the wrong shape or device.
+
+        .. experimental::
+
+            Part of the solver observable API, which may change while additional
+            solvers and observable categories are migrated to it.
+        """
+        if observables is not None:
+            self._validate_observables_owner(observables)
+        world_mask = self._normalize_reset_world_mask(world_mask)
+        self._eval_fk_worlds(state, world_mask)
+
+    def _eval_fk_worlds(self, state: State, world_mask: wp.array[wp.bool] | None) -> None:
+        """Evaluate forward kinematics of ``state`` for the articulations of the worlds ``world_mask`` selects.
+
+        ``world_mask`` is a normalized ``(world_count + 1,)`` mask, or ``None`` for
+        all worlds. The articulation mask is a solver-owned buffer allocated on the
+        first masked call; later calls launch kernels only.
+        """
+        model = self.model
+        if not model.articulation_count:
+            return
+        articulation_mask = None
+        if world_mask is not None:
+            articulation_mask = self._fk_articulation_mask
+            if articulation_mask is None:
+                articulation_mask = wp.empty(model.articulation_count, dtype=wp.bool, device=model.device)
+                self._fk_articulation_mask = articulation_mask
+            wp.launch(
+                _select_world_articulations,
+                dim=model.articulation_count,
+                inputs=[world_mask, model.world_count, model.articulation_world],
+                outputs=[articulation_mask],
+                device=model.device,
+            )
+        eval_fk(model, state.joint_q, state.joint_qd, state, mask=articulation_mask)
 
     def notify_model_changed(self, flags: ModelFlags | int) -> None:
         """Notify the solver that parts of the :class:`~newton.Model` were modified.
@@ -1375,7 +1558,9 @@ class SolverBase:
         :meth:`Model.get_attribute_notify_flags() <newton.Model.get_attribute_notify_flags>`
         returns the flags that cover an edited attribute, and
         :meth:`is_notify_model_changed_graphable` tells whether a notification
-        can be captured in a CUDA graph.
+        can be captured in a CUDA graph. When stepping with state observables
+        requested, call :meth:`forward` after a notification and before the next
+        :meth:`step`.
 
         Args:
             flags: Bit-mask of :class:`~newton.ModelFlags` or custom ``int``

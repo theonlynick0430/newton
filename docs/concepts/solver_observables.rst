@@ -99,6 +99,18 @@ Standard observables
    * - ``SOLVER_RESIDUAL`` / ``observables.solver_residual``
      - Per-world convergence residual of the step; see :ref:`solver_residual_observable`
      - :class:`~newton.solvers.SolverKamino` and :class:`~newton.solvers.SolverVBD`
+   * - ``MASS_MATRIX`` / ``observables.mass_matrix``
+     - Joint-space mass matrix of each articulation, with armature; a
+       :ref:`state observable <state_observables>`
+     - :class:`~newton.solvers.SolverMuJoCo` and :class:`~newton.solvers.SolverSteel`
+   * - ``GENERALIZED_BIAS`` / ``observables.generalized_bias``
+     - Generalized bias forces ``C(q, q_dot)*q_dot + g(q)``; a
+       :ref:`state observable <state_observables>`
+     - :class:`~newton.solvers.SolverMuJoCo` and :class:`~newton.solvers.SolverSteel`
+
+``BODY_QDD``, ``BODY_PARENT_F``, ``CONTACT_F`` and ``SOLVER_RESIDUAL`` are *step
+observables*: they describe the step that produced them. ``MASS_MATRIX`` and
+``GENERALIZED_BIAS`` are *state observables*; see :ref:`state_observables`.
 
 :class:`~newton.solvers.SolverKamino` computes acceleration as the discrete
 step-average ``(body_qd_out - body_qd_in) / dt``. Across an impact, this includes
@@ -246,6 +258,56 @@ bodies, including every entity of a model built without
 ``iterations=0`` the array is zero, and with
 ``integrate_with_external_rigid_solver=True`` only particles contribute. VBD also
 records this value for every iteration; see :ref:`vbd_residual_history`.
+
+.. _state_observables:
+
+State observables
+-----------------
+
+A state observable describes a state rather than the step that produced it.
+After :meth:`~newton.solvers.SolverBase.step` returns, the requested state
+observables describe ``state_out``, the same state as its ``body_q`` and
+``body_qd``. Model-based controllers can therefore read the joint-space dynamics
+at the current state without recomputing them:
+
+* ``MASS_MATRIX``: the joint-space mass matrix ``M(q)``, with the layout of the
+  ``H`` output of :func:`~newton.eval_mass_matrix`, shape
+  ``(articulation_count, max_dofs_per_articulation, max_dofs_per_articulation)``.
+  It includes :attr:`~newton.Model.joint_armature` and excludes solver-specific
+  additions.
+* ``GENERALIZED_BIAS``: ``C(q, q_dot)*q_dot + g(q)``, shape ``(joint_dof_count,)``,
+  equal to ``gravity_force + coriolis_force`` of
+  :func:`~newton.eval_inverse_dynamics_passive`. It excludes applied joint and
+  body forces, passive springs and dampers, drives, limits and contacts.
+
+:meth:`~newton.solvers.SolverBase.forward` brings a state and its state
+observables up to date without advancing time. It updates ``body_q`` and
+``body_qd`` from ``joint_q`` and ``joint_qd``, the requested state observables,
+and any data the solver carries into its next step. Step observables in the
+container are left unchanged. With state observables requested, a solver may
+carry work from the end of one step into the next, so call ``forward()`` before
+the next ``step()`` after any external write to the state, such as ``joint_q``,
+``joint_qd`` or kinematic-body targets, and after
+:meth:`~newton.solvers.SolverBase.notify_model_changed`. The first step after
+construction needs no prior ``forward()``.
+
+.. code-block:: python
+
+   kinds = solver.ObservableKind
+   observables = solver.observables({kinds.MASS_MATRIX, kinds.GENERALIZED_BIAS})
+
+   solver.step(state_0, state_1, control, contacts, dt, observables=observables)
+   # observables.mass_matrix and observables.generalized_bias describe state_1.
+
+   state_1.joint_q.assign(joint_q_reset)
+   solver.forward(state_1, observables, world_mask=reset_worlds)
+   # state_1.body_q and the observables of the reset worlds describe joint_q_reset.
+
+``world_mask`` has the meaning it has in :ref:`per-world reset masks <Per-world reset masks>`:
+shape ``(world_count + 1,)``, with ``None`` selecting every world. Unselected worlds
+keep their state and observables. Both ``step()`` with state observables requested
+and ``forward()`` perform no host synchronization or allocation in steady state, so
+they can be captured in a CUDA graph.
 
 .. _contact_force_observables:
 
