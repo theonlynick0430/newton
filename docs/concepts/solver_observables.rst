@@ -309,6 +309,20 @@ keep their state and observables. Both ``step()`` with state observables request
 and ``forward()`` perform no host synchronization or allocation in steady state, so
 they can be captured in a CUDA graph.
 
+:class:`~newton.solvers.SolverSteel` evaluates the kinematics and body inertias of
+``state_out`` at the end of the step and, on CUDA, reuses them as the first stage of
+the next step, so requesting the state observables adds only the mass-matrix and
+bias evaluations. ``forward()`` refreshes the reused data of the worlds it selects.
+A step without state observables,
+:meth:`~newton.solvers.SolverSteel.notify_model_changed` and
+:meth:`~newton.solvers.SolverSteel.notify_state_changed` end the reuse until a step
+with state observables or a ``forward()`` over every world; until then eager steps
+recompute their first stage. Capture the step after such a step or ``forward()``, so
+the graph records the reuse. On CPU, with ``parallel_tree``,
+``enable_joint_velocity_limits`` or ``enable_sleeping``, the observables are
+evaluated separately after the step. Models with a FREE or DISTANCE joint that is
+not the first joint of its articulation do not support the state observables.
+
 .. _contact_force_observables:
 
 Contact forces

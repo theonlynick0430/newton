@@ -242,6 +242,7 @@ from .sparse_contact import (
 )
 from .sparse_mass_matrix import _get_crba_sparse_factor_kernel, _SparseMassMatrixPlan, solve_sparse_mass_matrix
 from .sparse_pgs import _get_pgs_solve_sparse_kernel
+from .state_dynamics import _StateDynamics
 
 # SolverSteel rejects models with ``requires_grad``, so no kernel needs an adjoint.
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
@@ -1819,6 +1820,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         {
             SolverBase.ObservableKind.BODY_PARENT_F,
             SolverBase.ObservableKind.CONTACT_F,
+            SolverBase.ObservableKind.MASS_MATRIX,
+            SolverBase.ObservableKind.GENERALIZED_BIAS,
             ObservableKind.BODY_AWAKE,
         }
     )
@@ -3314,6 +3317,24 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         # The public attribute reports whether the carry runs, as ``deterministic`` reports the mode in effect.
         self._reuse_kinematics = self._reuse_kinematics_enabled
+        # The state observables follow the joint_qd convention of eval_mass_matrix, which such joints break.
+        self._state_observables_available = not extra_free_joint
+        # With state observables requested, steps carry their end-of-step first-stage terms into the next step
+        # where the serial first stage reads only the input state. A device-side contact torsion rollback would
+        # leave the carried terms describing coordinates the step discarded.
+        self._state_dynamics = _StateDynamics(
+            carry_supported=bool(
+                model.device.is_cuda
+                and model.articulation_count
+                and model.joint_count
+                and model.body_count
+                and not self._enable_joint_velocity_limits
+                and self._tree_plan is None
+                and self._sleeping is None
+                and not extra_free_joint
+                and self._device_torsion is None
+            ),
+        )
         count = max(model.articulation_count, 1)
         self._fk_id_valid = wp.zeros(count, dtype=wp.int32, device=model.device)
         self._fk_id_none = wp.zeros(count, dtype=wp.int32, device=model.device)
@@ -3424,9 +3445,19 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     @property
     def supported_observables(self) -> frozenset[str]:
-        """Return the observables available for this configuration; ``BODY_AWAKE`` requires ``enable_sleeping``."""
+        """Return the observables available for this configuration.
+
+        ``BODY_AWAKE`` requires ``enable_sleeping``. ``MASS_MATRIX`` and ``GENERALIZED_BIAS`` are
+        unavailable for models with a FREE or DISTANCE joint that is not the first joint of its
+        articulation, whose twist the solver references at the articulation origin rather than
+        at the child's center of mass.
+        """
         kinds = super().supported_observables
-        return kinds if self._sleeping is not None else kinds - {self.ObservableKind.BODY_AWAKE}
+        if self._sleeping is None:
+            kinds = kinds - {self.ObservableKind.BODY_AWAKE}
+        if not self._state_observables_available:
+            kinds = kinds - {self.ObservableKind.MASS_MATRIX, self.ObservableKind.GENERALIZED_BIAS}
+        return kinds
 
     @override
     def observables(
@@ -3439,7 +3470,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         """Allocate observable arrays; ``body_awake`` starts with the solver's current flags.
 
         See :meth:`SolverBase.observables` for the shared allocation contract. Allocating
-        ``BODY_AWAKE`` launches a kernel, so call this before graph capture.
+        ``BODY_AWAKE`` launches a kernel, and requesting a state observable allocates the solver's
+        buffers for it on first use, so call this before graph capture.
 
         Args:
             kinds: Observable kinds to allocate, as in :meth:`SolverBase.observables`.
@@ -3463,7 +3495,16 @@ class SolverSteel(SolverBase, CouplingInterface):
         observables = super().observables(kinds, contacts=contacts, requires_grad=requires_grad)
         if observables.is_requested(self.ObservableKind.BODY_AWAKE):
             self._copy_body_awake(observables)
+        if self._requests_state_observables(observables):
+            self._state_dynamics.allocate(self.model)
         return observables
+
+    def _requests_state_observables(self, observables: "SolverSteel.Observables | None") -> bool:
+        """Whether ``observables`` requests a state observable (the mass matrix or the generalized bias)."""
+        kinds = SolverBase.ObservableKind
+        return observables is not None and (
+            observables.is_requested(kinds.MASS_MATRIX) or observables.is_requested(kinds.GENERALIZED_BIAS)
+        )
 
     def _copy_body_awake(self, observables: "SolverSteel.Observables") -> None:
         """Copy the solver's per-body awake flags into ``observables.body_awake``."""
@@ -3614,6 +3655,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         ):
             # The carried kinematics and inverse-dynamics terms read these properties.
             self._fk_id_valid.zero_()
+            self._state_dynamics.dirty = True
         if flags & ModelFlags.BODY_PROPERTIES:
             self._update_kinematic_state()
         if flags & (ModelFlags.BODY_PROPERTIES | dof_inertial):
@@ -3850,7 +3892,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         formed when publishing a step, for the next step's input state. Overwriting or replacing
         that state's ``joint_q``, ``joint_qd`` or ``body_q`` makes them stale; call this so the next
         step re-derives them for the selected worlds. :meth:`reset` does the same for its worlds
-        beside its other clears. Without the carry this is a no-op.
+        beside its other clears. Steps that request state observables carry such terms as well;
+        this makes the next eager step re-derive them for every world, while :meth:`forward`
+        re-derives them for the edited worlds directly. Without a carry this is a no-op.
 
         Args:
             state: The state the next step reads, whose joint or body arrays were written.
@@ -3861,6 +3905,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         """
         del state
         world_mask = self._normalize_reset_world_mask(world_mask)
+        self._state_dynamics.dirty = True
         if not self._reuse_kinematics_enabled:
             return
         if world_mask is None:
@@ -3975,6 +4020,54 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._clear_warmstart_history(world_mask)
         self._retake_status_snapshot()
 
+    @override
+    def forward(
+        self,
+        state: State,
+        observables: SolverBase.Observables | None = None,
+        *,
+        world_mask: wp.array[wp.bool] | None = None,
+    ) -> None:
+        """Bring ``state``, the requested state observables and the carried terms up to date without stepping.
+
+        See :meth:`SolverBase.forward` for the contract. With
+        :attr:`~newton.solvers.SolverBase.ObservableKind.MASS_MATRIX` or
+        :attr:`~newton.solvers.SolverBase.ObservableKind.GENERALIZED_BIAS` requested, the solver
+        evaluates its first-stage terms of ``state`` for the selected worlds (forward kinematics,
+        motion subspaces, body twists, inertias, bias wrenches and composite inertias), writes
+        ``body_q`` and ``body_qd`` from them, publishes the requested values and keeps the terms
+        for the next :meth:`step`, which then skips re-deriving them. Configurations that cannot
+        carry the terms (see :meth:`step`) evaluate ``body_q`` and ``body_qd`` with
+        :func:`newton.eval_fk` and the published values from scratch buffers. Without a state
+        observable requested, this evaluates :func:`newton.eval_fk` for the selected worlds and
+        drops carried terms as :meth:`notify_state_changed` does.
+
+        Args:
+            state: State to update in place; its ``joint_q`` and ``joint_qd`` are the inputs.
+            observables: Optional container allocated by :meth:`observables`.
+            world_mask: Optional boolean mask of shape ``(world_count + 1,)`` selecting the worlds
+                to update, as in :meth:`reset`; ``None`` updates every world.
+
+        .. experimental::
+
+            Part of the solver observable API, which may change while additional
+            solvers and observable categories are migrated to it.
+        """
+        if observables is not None:
+            self._validate_observables_owner(observables)
+        world_mask = self._normalize_reset_world_mask(world_mask)
+        dynamics = self._state_dynamics
+        state_observables = observables if self._requests_state_observables(observables) else None
+        if state_observables is not None and dynamics.carry_supported:
+            dynamics.refresh(self, state, state_observables, world_mask=world_mask)
+            if world_mask is None:
+                dynamics.dirty = False
+            return
+        self.notify_state_changed(state, world_mask=world_mask)
+        self._eval_fk_worlds(state, world_mask)
+        if state_observables is not None:
+            dynamics.refresh(self, state, state_observables, world_mask=world_mask)
+
     def _retake_status_snapshot(self) -> None:
         """Replace a checked status snapshot taken before a reset, so it does not report what the reset cleared."""
         if self._status_snapshot_checked and not self.model.device.is_capturing:
@@ -4013,6 +4106,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if kinematic:
             # The coupler wrote the input state; the carried kinematics are stale.
             self._fk_id_valid.zero_()
+            self._state_dynamics.dirty = True
         if not self._friction_anchors_enabled or not self._coupling_iteration_restarts:
             return
         # step() runs both, so a graph captured from the coupled step records them; a reset cancels both.
@@ -7569,6 +7663,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 allowed when the solver was constructed.
             dt: Time step [s].
             observables: Optional solver observable arrays allocated by :meth:`observables`.
+                With :attr:`~newton.solvers.SolverBase.ObservableKind.MASS_MATRIX` or
+                :attr:`~newton.solvers.SolverBase.ObservableKind.GENERALIZED_BIAS` requested,
+                the step ends by evaluating its first-stage terms of ``state_out`` and, on CUDA
+                without ``parallel_tree``, ``enable_joint_velocity_limits`` or ``enable_sleeping``,
+                the next such step starts from them instead of re-deriving them from its input
+                state. A caller that writes the state in between calls :meth:`forward`.
 
         Returns:
             ``state_out``.
@@ -7593,8 +7693,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             if observables is not None and observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F)
             else None
         )
+        state_observables = observables if self._requests_state_observables(observables) else None
         try:
-            self._advance(state_in, state_out, control, contacts, dt, body_parent_f)
+            self._advance(state_in, state_out, control, contacts, dt, body_parent_f, state_observables)
         except BaseException:
             if self._double_buffer_selected:
                 self._double_buffer_selected = False
@@ -7605,6 +7706,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             raise
         finally:
             self._profile_stage(None)
+        if state_observables is not None and not self._state_dynamics.carry_supported:
+            # Without the carry the published values are evaluated from the final output state.
+            self._state_dynamics.refresh(self, state_out, state_observables)
         if observables is not None and observables.is_requested(SolverBase.ObservableKind.CONTACT_F):
             # Rows are built only for articulated models; without articulations every contact reports zero.
             inv_dt = 1.0 / dt if self.model.articulation_count else 0.0
@@ -7629,6 +7733,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         contacts: Contacts | None,
         dt: float,
         body_parent_f: wp.array | None,
+        state_observables: SolverBase.Observables | None = None,
     ) -> State:
         """Run the stages of :meth:`step` after its input checks."""
         if self._coupling_patch_history_restore_pending:
@@ -7707,6 +7812,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._double_buffered:
             self._select_double_buffer()
         state_aug = self._prepare_augmented_state(state_in)
+        # With state observables requested, the step ends by forming the first-stage terms of state_out, which the
+        # next such step starts from; any other step leaves terms the next input state may not match.
+        dynamics = self._state_dynamics
+        state_carry = state_observables is not None and dynamics.carry_supported
+        carried = state_carry and not dynamics.dirty
+        if not state_carry:
+            dynamics.dirty = True
         self._begin_dense_rows()
         distance_limit_joint_q_prev = state_in.joint_q
         if self._distance_limit_count and state_in.joint_q.ptr == state_out.joint_q.ptr:
@@ -7716,7 +7828,7 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         # Stage 1: forward kinematics, inverse dynamics with implicit drives, and CRBA.
         self._profile_stage("fk_id_crba")
-        stage3_qd = self._stage1_fk_id(state_in, state_aug, state_out)
+        stage3_qd = self._stage1_fk_id(state_in, state_aug, state_out, state_carry=state_carry, carried=carried)
         # With sleeping, wrenches go to solver-owned history first, so frozen bodies never read a caller buffer.
         computed_parent_f = self._sleeping.parent_wrenches if self._sleeping is not None else body_parent_f
         self._stage1_joint_tau(state_in, state_aug, state_out, control, dt)
@@ -7732,7 +7844,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     device=model.device,
                 )
                 parent_wrench_prescale = self._parent_wrench_prescale
-        self._stage1_crba(state_aug, dt)
+        self._stage1_crba(state_aug, dt, carried=carried)
 
         # Stage 2: factor the augmented mass matrix of every articulation group.
         self._profile_stage("factor")
@@ -7897,7 +8009,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
         if self._distance_limit_count:
             self._project_distance_limits(distance_limit_joint_q_prev, state_out)
-        self._stage7_update_kinematics(state_out)
+        if state_carry:
+            dynamics.refresh(self, state_out, state_observables)
+            dynamics.dirty = False
+        else:
+            self._stage7_update_kinematics(state_out)
         if self._sleeping is not None:
             self._sleeping.finish(state_in, state_out, state_aug, dt)
         if body_parent_f is not None and computed_parent_f is not None and body_parent_f.ptr != computed_parent_f.ptr:
@@ -9016,11 +9132,20 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._fk_id_state_tokens[state] = token
         return token
 
-    def _stage1_fk_id(self, state_in: State, state_aug: State, state_out: State) -> wp.array:
-        """Evaluate forward kinematics and the inverse-dynamics bias; return the predictor's input velocity."""
+    def _stage1_fk_id(
+        self, state_in: State, state_aug: State, state_out: State, *, state_carry: bool = False, carried: bool = False
+    ) -> wp.array:
+        """Evaluate forward kinematics and the inverse-dynamics bias; return the predictor's input velocity.
+
+        ``state_carry`` marks a step that carries its end-of-step terms into the next step instead of the
+        ``reuse_kinematics`` source check; ``carried`` marks one whose input terms were carried in.
+        """
         model = self.model
+        if carried:
+            # The previous step or forward() left the terms of the input state in the solver's buffers.
+            return state_in.joint_qd
         reuse = self._fk_id_none
-        if self._reuse_kinematics_enabled:
+        if self._reuse_kinematics_enabled and not state_carry:
             # The carried terms belong to the state they were published into. The check runs on the device, so a
             # captured step compares its input against the latest publication on every replay: a chain that feeds
             # each step the previous one's output keeps the carry, and a step replayed from an unchanged input
@@ -9350,8 +9475,54 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=self.model.device,
             )
 
-    def _stage1_crba(self, state_aug: State, dt: float):
-        """Build the joint-space mass matrix of articulations due for a refresh and add drive terms."""
+    def _launch_composite_inertia(self, body_I_s: wp.array, mask: wp.array, body_I_c: wp.array) -> None:
+        """Reduce the composite inertias of the articulations ``mask`` selects, children into parents."""
+        model = self.model
+        if self._composite_inertia_warp_kernel is not None:
+            # One warp per responding articulation.
+            wp.launch_tiled(
+                self._composite_inertia_warp_kernel,
+                dim=[
+                    (self._composite_articulation_count + _COMPOSITE_INERTIA_WARPS_PER_BLOCK - 1)
+                    // _COMPOSITE_INERTIA_WARPS_PER_BLOCK
+                ],
+                inputs=[
+                    self._composite_articulation_count,
+                    self._composite_articulations,
+                    model.articulation_start,
+                    self._articulation_joint_end,
+                    model.joint_ancestor,
+                    model.joint_child,
+                    body_I_s,
+                    mask,
+                ],
+                outputs=[body_I_c],
+                block_dim=32 * _COMPOSITE_INERTIA_WARPS_PER_BLOCK,
+                device=model.device,
+            )
+            return
+        wp.launch(
+            compute_composite_inertia,
+            dim=model.articulation_count,
+            inputs=[
+                model.articulation_start,
+                self._articulation_joint_end,
+                mask,
+                model.joint_ancestor,
+                model.joint_child,
+                body_I_s,
+            ],
+            outputs=[body_I_c],
+            device=model.device,
+            block_dim=128,
+        )
+
+    def _stage1_crba(self, state_aug: State, dt: float, carried: bool = False):
+        """Build the joint-space mass matrix of articulations due for a refresh and add drive terms.
+
+        With ``carried``, the previous step or :meth:`forward` left every body inertia and composite
+        inertia of the input state in the solver's buffers.
+        """
         model = self.model
         # Only the every-step case can select unmasked assembly on the host. Longer intervals
         # follow device-side phases so a short graph cannot capture permanent factorization reuse.
@@ -9370,7 +9541,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             outputs=[self._mass_update_mask, self._mass_factor_dt],
             device=model.device,
         )
-        if not global_flag:
+        if not global_flag and not carried:
             # Scheduled and requested refreshes both need fresh body inertias.
             wp.launch(
                 refresh_masked_body_inertia,
@@ -9389,45 +9560,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 outputs=[state_aug._body_I_s, self._body_inertia_terms],
                 device=model.device,
             )
-        if self._composite_inertia_warp_kernel is not None:
-            # Reduce the responding articulations selected by the device refresh mask,
-            # one warp per articulation.
-            wp.launch_tiled(
-                self._composite_inertia_warp_kernel,
-                dim=[
-                    (self._composite_articulation_count + _COMPOSITE_INERTIA_WARPS_PER_BLOCK - 1)
-                    // _COMPOSITE_INERTIA_WARPS_PER_BLOCK
-                ],
-                inputs=[
-                    self._composite_articulation_count,
-                    self._composite_articulations,
-                    model.articulation_start,
-                    self._articulation_joint_end,
-                    model.joint_ancestor,
-                    model.joint_child,
-                    state_aug._body_I_s,
-                    self._mass_update_mask,
-                ],
-                outputs=[self._body_I_c],
-                block_dim=32 * _COMPOSITE_INERTIA_WARPS_PER_BLOCK,
-                device=model.device,
-            )
-        elif not global_flag or self._composite_articulation_count:
-            wp.launch(
-                compute_composite_inertia,
-                dim=model.articulation_count,
-                inputs=[
-                    model.articulation_start,
-                    self._articulation_joint_end,
-                    self._mass_update_mask,
-                    model.joint_ancestor,
-                    model.joint_child,
-                    state_aug._body_I_s,
-                ],
-                outputs=[self._body_I_c],
-                device=model.device,
-                block_dim=128,
-            )
+        if not carried and (
+            self._composite_inertia_warp_kernel is not None or not global_flag or self._composite_articulation_count
+        ):
+            # Reduce the articulations selected by the device refresh mask.
+            self._launch_composite_inertia(state_aug._body_I_s, self._mass_update_mask, self._body_I_c)
         for size in self._size_groups:
             n_arts = self._n_arts_by_size[size]
             if size == self._sparse_mass_matrix_size:
