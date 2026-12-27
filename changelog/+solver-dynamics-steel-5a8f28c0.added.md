@@ -1,0 +1,1 @@
+Add `SolverBase.ObservableKind.MASS_MATRIX` and `SolverBase.ObservableKind.GENERALIZED_BIAS` to `SolverSteel`, which on CUDA reuses the kinematics and body inertias it evaluates for `state_out` as the first stage of the next step.
