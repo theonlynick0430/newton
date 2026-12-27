@@ -1250,6 +1250,50 @@ actuators, construct the collision pipeline before the solver if using a custom 
 When switching to a larger buffer, step once with it before capturing a CUDA
 graph so the solver can grow its contact mapping.
 
+.. _mujoco-state-observables:
+
+State observables and split steps
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+MuJoCo Warp computes the joint-space mass matrix ``M`` and the bias forces
+``qfrc_bias`` in the position and velocity stage of its step (``step1``), before
+the control input matters. :class:`~newton.solvers.SolverMuJoCo` publishes them as
+the :ref:`state observables <state_observables>` ``MASS_MATRIX`` and
+``GENERALIZED_BIAS``, converted to Newton's DOF order and velocity convention.
+With MuJoCo collision detection (``use_mujoco_contacts=True``), a step that
+requests them splits MuJoCo Warp's step at the control input:
+
+1. If MuJoCo's data does not describe ``state_in`` yet, as on the first step, push
+   ``state_in`` and run ``step1``. Otherwise continue from the ``step1`` that the
+   previous step or :meth:`~newton.solvers.SolverMuJoCo.forward` ran.
+2. Push the control and integrate (``step2``).
+3. Pull ``state_out``, as in a full step.
+4. Run ``step1`` at the new state, including the collision detection for the next
+   step, and publish ``M`` and the bias forces.
+
+The step does the same MuJoCo work as a full step, plus the conversion of ``M`` and
+the bias forces. MuJoCo's coordinates persist between such steps instead of being
+pushed from ``state_in``, so call :meth:`~newton.solvers.SolverMuJoCo.forward` after
+writing ``joint_q``, ``joint_qd`` or the targets of kinematic bodies, and after
+:meth:`~newton.solvers.SolverMuJoCo.notify_model_changed`.
+:meth:`~newton.solvers.SolverMuJoCo.reset` writes the reset coordinates to MuJoCo
+immediately. Kinematic roots held by welds are moved back to their prescribed
+coordinates before ``step1``, as the push before a full step does. The overflow
+observable of a split step also reports the collision detection at ``state_in``.
+Sensors that MuJoCo evaluates in ``step1`` describe ``state_out``.
+
+With Newton contacts, the contacts of ``state_in`` reach the solver only in
+:meth:`~newton.solvers.SolverMuJoCo.step`, after the previous step ended. A step
+that requests state observables then runs as without them and adds ``step1`` at
+``state_out``, which costs more than a step without them. Speculative contacts
+work this way too.
+
+State observables require MuJoCo Warp, an integrator other than RK4, whose
+split step MuJoCo Warp does not provide, and the default ``update_data_interval``.
+:meth:`~newton.solvers.SolverMuJoCo.observables` raises ``ValueError`` otherwise.
+The published mass matrix also contains MuJoCo's actuator and tendon armature, if
+any, and DOFs without a MuJoCo DOF, such as those of mocap roots, publish zeros.
+
 Separated speculative contacts
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

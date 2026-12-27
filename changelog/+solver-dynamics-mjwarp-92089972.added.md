@@ -1,0 +1,1 @@
+Add support for the state observables `MASS_MATRIX` and `GENERALIZED_BIAS` and `forward()` to `SolverMuJoCo` on MuJoCo Warp. With MuJoCo collision detection, a step that requests them splits MuJoCo Warp's step at the control input and runs the position and velocity stage at `state_out`, so the published dynamics cost only a layout conversion.

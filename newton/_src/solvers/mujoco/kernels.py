@@ -1178,6 +1178,7 @@ def convert_warp_coords_to_mj_kernel(
     mj_qd_start: wp.array[wp.int32],
     jnt_mocap: wp.array[wp.int32],
     write_state: bool,
+    kinematic_body_flags: wp.array[wp.int32],
     # outputs
     qpos: wp.array2d[wp.float32],
     qvel: wp.array2d[wp.float32],
@@ -1194,6 +1195,7 @@ def convert_warp_coords_to_mj_kernel(
     poses are written. ``mocap_root_moved`` flags worlds whose mocap roots moved,
     since MuJoCo does not wake trees resting on a moving mocap body. ``mocap_twist``
     receives each mocap root's world twist at its origin, which MuJoCo does not hold.
+    With ``kinematic_body_flags``, only joints whose child body is kinematic are written.
     """
     worldid, jntid = wp.tid()
 
@@ -1201,6 +1203,8 @@ def convert_warp_coords_to_mj_kernel(
         return
 
     joint_id = joints_per_world * worldid + jntid
+    if kinematic_body_flags and (kinematic_body_flags[joint_child[joint_id]] & BodyFlags.KINEMATIC) == 0:
+        return
 
     mocap = int(-1)
     # Without a state only fixed roots, whose pose does not depend on joint coordinates, are current.
@@ -3620,6 +3624,265 @@ def convert_qfrc_from_mj_kernel(
         axis_count = joint_dof_dim[joint_id, 0] + joint_dof_dim[joint_id, 1]
         for i in range(axis_count):
             qfrc[wqd_i + i] = mjw_qfrc[worldid, qd_i + i]
+
+
+@wp.func
+def mjc_joint_dof_span(joint_type: int) -> int:
+    """Return how many MuJoCo DOFs each Newton DOF of a joint combines: all of a FREE or BALL joint, else one."""
+    if joint_type == JointType.FREE:
+        return 6
+    if joint_type == JointType.BALL:
+        return 3
+    return 1
+
+
+@wp.func
+def mjc_joint_velocity_frame(
+    joint_type: int,
+    q_i: int,
+    worldid: int,
+    qpos: wp.array2d[wp.float32],
+    X_p: wp.transform,
+    X_c: wp.transform,
+    com: wp.vec3,
+):
+    """Return the rotations and COM offset that relate a joint's Newton and MuJoCo velocities.
+
+    For a FREE joint: the body's world rotation, the parent anchor rotation and the
+    COM offset in world. For a BALL joint: MuJoCo's joint rotation and the child
+    anchor rotation. Identity otherwise.
+    """
+    if joint_type == JointType.FREE:
+        rot = quat_wxyz_to_xyzw(
+            wp.quat(qpos[worldid, q_i + 3], qpos[worldid, q_i + 4], qpos[worldid, q_i + 5], qpos[worldid, q_i + 6])
+        )
+        return rot, wp.transform_get_rotation(X_p), wp.quat_rotate(rot, com)
+    if joint_type == JointType.BALL:
+        rot = quat_wxyz_to_xyzw(
+            wp.quat(qpos[worldid, q_i + 0], qpos[worldid, q_i + 1], qpos[worldid, q_i + 2], qpos[worldid, q_i + 3])
+        )
+        return rot, wp.transform_get_rotation(X_c), wp.vec3(0.0)
+    return wp.quat_identity(), wp.quat_identity(), wp.vec3(0.0)
+
+
+@wp.func
+def mjc_velocity_of_newton_dof(
+    joint_type: int,
+    axis: int,
+    joint_rot: wp.quat,
+    anchor_rot: wp.quat,
+    com_world: wp.vec3,
+) -> wp.spatial_vector:
+    """Return column ``axis`` of the map ``T`` from a joint's Newton velocities to its MuJoCo velocities.
+
+    Entries cover the MuJoCo DOFs that :func:`mjc_joint_dof_span` combines, from the
+    first. A FREE joint maps the COM velocity ``v_c`` and angular velocity ``w`` in the
+    parent anchor frame ``R_p`` to MuJoCo's origin velocity in world and angular
+    velocity in the body frame ``R``: ``v_o = R_p v_c + c_w x (R_p w)``,
+    ``w_b = R^T R_p w``. A BALL joint maps the angular velocity in the parent anchor
+    frame to the child frame: ``w_mj = R(q_mj^-1 q_c) w``. Other joints map one to one.
+    The arguments come from :func:`mjc_joint_velocity_frame`.
+    """
+    unit = wp.vec3(
+        wp.where(axis % 3 == 0, 1.0, 0.0), wp.where(axis % 3 == 1, 1.0, 0.0), wp.where(axis % 3 == 2, 1.0, 0.0)
+    )
+    if joint_type == JointType.FREE:
+        direction = wp.quat_rotate(anchor_rot, unit)
+        if axis < 3:
+            return wp.spatial_vector(direction, wp.vec3(0.0))
+        return wp.spatial_vector(wp.cross(com_world, direction), wp.quat_rotate_inv(joint_rot, direction))
+    if joint_type == JointType.BALL:
+        return wp.spatial_vector(wp.quat_rotate_inv(joint_rot, wp.quat_rotate(anchor_rot, unit)), wp.vec3(0.0))
+    return wp.spatial_vector(1.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+
+@wp.func
+def mjc_mass_matrix_entry(
+    M_elemid: wp.array2d[int], M: wp.array2d[wp.float32], worldid: int, row: int, col: int
+) -> float:
+    """Read entry ``(row, col)`` of MuJoCo Warp's CSR mass matrix, which stores each tree's lower triangle."""
+    madr = M_elemid[wp.max(row, col), wp.min(row, col)]
+    if madr < 0:
+        return 0.0
+    return M[worldid, madr]
+
+
+@wp.func
+def mjc_bias_force(
+    qfrc_bias: wp.array2d[wp.float32],
+    M_elemid: wp.array2d[int],
+    M: wp.array2d[wp.float32],
+    worldid: int,
+    dof: int,
+    root_dof: int,
+    origin_acc: wp.vec3,
+) -> float:
+    """Return ``(b_mj + M_mj Tdot qd)[dof]``, where ``Tdot qd`` is ``origin_acc`` on a FREE root's linear DOFs."""
+    force = qfrc_bias[worldid, dof]
+    if root_dof >= 0:
+        for k in range(3):
+            force += mjc_mass_matrix_entry(M_elemid, M, worldid, dof, root_dof + k) * origin_acc[k]
+    return force
+
+
+@wp.kernel
+def convert_mass_matrix_from_mj_kernel(
+    articulation_start: wp.array[wp.int32],
+    joint_type: wp.array[wp.int32],
+    joint_qd_start: wp.array[wp.int32],
+    joint_child: wp.array[wp.int32],
+    joint_X_p: wp.array[wp.transform],
+    joint_X_c: wp.array[wp.transform],
+    body_com: wp.array[wp.vec3],
+    dof_joint: wp.array[wp.int32],
+    joints_per_world: int,
+    mj_q_start: wp.array[wp.int32],
+    mj_qd_start: wp.array[wp.int32],
+    M_elemid: wp.array2d[int],
+    qpos: wp.array2d[wp.float32],
+    M: wp.array2d[wp.float32],
+    # outputs
+    mass_matrix: wp.array3d[wp.float32],
+):
+    """Convert MuJoCo's mass matrix to Newton's dense per-articulation layout, ``M_newton = T^T M_mj T``.
+
+    ``T`` maps Newton velocities to MuJoCo velocities joint by joint; see
+    :func:`mjc_velocity_of_newton_dof`. Each thread computes one entry of the lower
+    triangle and mirrors it, so the result is exactly symmetric. DOFs without a
+    MuJoCo DOF, such as those of mocap roots, get zero rows and columns.
+    """
+    art, row, col = wp.tid()
+    if col > row:
+        return
+    joint_begin = articulation_start[art]
+    dof_begin = joint_qd_start[joint_begin]
+    if row >= joint_qd_start[articulation_start[art + 1]] - dof_begin:
+        return
+    worldid = joint_begin // joints_per_world
+
+    value = float(0.0)
+    joint_r = dof_joint[dof_begin + row]
+    joint_c = dof_joint[dof_begin + col]
+    q_r = mj_q_start[joint_r - worldid * joints_per_world]
+    q_c = mj_q_start[joint_c - worldid * joints_per_world]
+    if q_r >= 0 and q_c >= 0:
+        type_r = joint_type[joint_r]
+        type_c = joint_type[joint_c]
+        axis_r = dof_begin + row - joint_qd_start[joint_r]
+        axis_c = dof_begin + col - joint_qd_start[joint_c]
+        start_r = mj_qd_start[joint_r - worldid * joints_per_world]
+        start_c = mj_qd_start[joint_c - worldid * joints_per_world]
+        if mjc_joint_dof_span(type_r) == 1 and mjc_joint_dof_span(type_c) == 1:
+            value = mjc_mass_matrix_entry(M_elemid, M, worldid, start_r + axis_r, start_c + axis_c)
+        else:
+            rot_r, anchor_r, com_r = mjc_joint_velocity_frame(
+                type_r, q_r, worldid, qpos, joint_X_p[joint_r], joint_X_c[joint_r], body_com[joint_child[joint_r]]
+            )
+            t_r = mjc_velocity_of_newton_dof(type_r, axis_r, rot_r, anchor_r, com_r)
+            start_r += wp.where(mjc_joint_dof_span(type_r) == 1, axis_r, 0)
+            rot_c, anchor_c, com_c = mjc_joint_velocity_frame(
+                type_c, q_c, worldid, qpos, joint_X_p[joint_c], joint_X_c[joint_c], body_com[joint_child[joint_c]]
+            )
+            t_c = mjc_velocity_of_newton_dof(type_c, axis_c, rot_c, anchor_c, com_c)
+            start_c += wp.where(mjc_joint_dof_span(type_c) == 1, axis_c, 0)
+            # Constant bounds unroll, so the coefficients stay in registers; entries beyond a span are zero.
+            for p in range(6):
+                if t_r[p] != 0.0:
+                    column = float(0.0)
+                    for q in range(6):
+                        if t_c[q] != 0.0:
+                            column += mjc_mass_matrix_entry(M_elemid, M, worldid, start_r + p, start_c + q) * t_c[q]
+                    value += t_r[p] * column
+
+    mass_matrix[art, row, col] = value
+    mass_matrix[art, col, row] = value
+
+
+@wp.kernel
+def convert_generalized_bias_from_mj_kernel(
+    joints_per_world: int,
+    joint_type: wp.array[wp.int32],
+    joint_qd_start: wp.array[wp.int32],
+    joint_dof_dim: wp.array2d[wp.int32],
+    joint_child: wp.array[wp.int32],
+    joint_articulation: wp.array[wp.int32],
+    articulation_start: wp.array[wp.int32],
+    joint_X_p: wp.array[wp.transform],
+    joint_X_c: wp.array[wp.transform],
+    body_com: wp.array[wp.vec3],
+    mj_q_start: wp.array[wp.int32],
+    mj_qd_start: wp.array[wp.int32],
+    M_elemid: wp.array2d[int],
+    qpos: wp.array2d[wp.float32],
+    qvel: wp.array2d[wp.float32],
+    M: wp.array2d[wp.float32],
+    qfrc_bias: wp.array2d[wp.float32],
+    # outputs
+    generalized_bias: wp.array[wp.float32],
+):
+    """Convert MuJoCo's ``qfrc_bias`` to Newton's DOF order and generalized-force convention.
+
+    With ``qd_mj = T qd`` (see :func:`mjc_velocity_of_newton_dof`), the bias in
+    Newton's coordinates is ``b = T^T (b_mj + M_mj Tdot qd)``. Only the origin
+    velocity of a FREE root depends on the state through its COM offset ``c_w``:
+    holding Newton's velocities, the origin accelerates by ``-w x (w x c_w)``.
+    FREE joints take ``T`` in world rather than parent-anchor axes, since their
+    generalized forces are world-frame COM wrenches.
+    """
+    worldid, jntid = wp.tid()
+    q_i = mj_q_start[jntid]
+    if q_i < 0:
+        return
+    joint_id = joints_per_world * worldid + jntid
+    world_joint_begin = worldid * joints_per_world
+
+    # The FREE root of the joint's tree adds M_mj[:, root] times its origin acceleration.
+    root = joint_id
+    if joint_articulation[joint_id] >= 0:
+        root = articulation_start[joint_articulation[joint_id]]
+    root_q = mj_q_start[root - world_joint_begin]
+    root_dof = int(-1)
+    origin_acc = wp.vec3(0.0)
+    if joint_type[root] == JointType.FREE and root_q >= 0:
+        root_dof = mj_qd_start[root - world_joint_begin]
+        root_rot = quat_wxyz_to_xyzw(
+            wp.quat(
+                qpos[worldid, root_q + 3],
+                qpos[worldid, root_q + 4],
+                qpos[worldid, root_q + 5],
+                qpos[worldid, root_q + 6],
+            )
+        )
+        w = wp.quat_rotate(
+            root_rot, wp.vec3(qvel[worldid, root_dof + 3], qvel[worldid, root_dof + 4], qvel[worldid, root_dof + 5])
+        )
+        com_world = wp.quat_rotate(root_rot, body_com[joint_child[root]])
+        origin_acc = -wp.cross(w, wp.cross(w, com_world))
+
+    jtype = joint_type[joint_id]
+    span = mjc_joint_dof_span(jtype)
+    qd_i = mj_qd_start[jntid]
+    wqd_i = joint_qd_start[joint_id]
+    dof_count = joint_dof_dim[joint_id, 0] + joint_dof_dim[joint_id, 1]
+    if span == 1:
+        for axis in range(dof_count):
+            generalized_bias[wqd_i + axis] = mjc_bias_force(
+                qfrc_bias, M_elemid, M, worldid, qd_i + axis, root_dof, origin_acc
+            )
+        return
+
+    rot, anchor, com = mjc_joint_velocity_frame(
+        jtype, q_i, worldid, qpos, joint_X_p[joint_id], joint_X_c[joint_id], body_com[joint_child[joint_id]]
+    )
+    if jtype == JointType.FREE:
+        # Newton's generalized forces on FREE joints are world-frame COM wrenches, as in Control.joint_f.
+        anchor = wp.quat_identity()
+    force = wp.spatial_vector()
+    for p in range(6):
+        if p < span:
+            force[p] = mjc_bias_force(qfrc_bias, M_elemid, M, worldid, qd_i + p, root_dof, origin_acc)
+    for axis in range(dof_count):
+        generalized_bias[wqd_i + axis] = wp.dot(mjc_velocity_of_newton_dof(jtype, axis, rot, anchor, com), force)
 
 
 @wp.kernel
