@@ -1267,12 +1267,16 @@ requests them splits MuJoCo Warp's step at the control input:
    ``state_in`` and run ``step1``. Otherwise continue from the ``step1`` that the
    previous step or :meth:`~newton.solvers.SolverMuJoCo.forward` ran.
 2. Push the control and integrate (``step2``).
-3. Pull ``state_out``, as in a full step.
+3. Pull ``state_out``'s joint coordinates, as in a full step.
 4. Run ``step1`` at the new state, including the collision detection for the next
-   step, and publish ``M`` and the bias forces.
+   step, publish ``M`` and the bias forces, and write ``body_q`` and ``body_qd``
+   from ``step1``'s body poses and velocities instead of evaluating
+   :func:`~newton.eval_fk` again.
 
 The step does the same MuJoCo work as a full step, plus the conversion of ``M`` and
-the bias forces. MuJoCo's coordinates persist between such steps instead of being
+the bias forces. ``body_q`` and ``body_qd`` agree with :func:`~newton.eval_fk` of
+``state_out`` up to float32 rounding; articulations with a kinematic mocap root,
+which MuJoCo holds at rest, still use :func:`~newton.eval_fk`. MuJoCo's coordinates persist between such steps instead of being
 pushed from ``state_in``, so call :meth:`~newton.solvers.SolverMuJoCo.forward` after
 writing ``joint_q``, ``joint_qd`` or the targets of kinematic bodies, and after
 :meth:`~newton.solvers.SolverMuJoCo.notify_model_changed`.

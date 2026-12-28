@@ -3726,6 +3726,41 @@ def mjc_bias_force(
 
 
 @wp.kernel
+def convert_body_state_from_mj_kernel(
+    mjc_body_to_newton: wp.array2d[wp.int32],
+    body_rootid: wp.array[wp.int32],
+    body_com: wp.array[wp.vec3],
+    xpos: wp.array2d[wp.vec3],
+    xquat: wp.array2d[wp.quat],
+    subtree_com: wp.array2d[wp.vec3],
+    cvel: wp.array2d[wp.spatial_vector],
+    # outputs
+    body_q: wp.array[wp.transform],
+    body_qd: wp.array[wp.spatial_vector],
+):
+    """Write Newton body poses and COM twists from MuJoCo Warp's position and velocity stage.
+
+    MuJoCo's body frame is Newton's body frame. ``cvel`` is ``[omega; v_c]``, ``v_c`` the velocity of the point
+    at the subtree COM of the body's tree root, both in world axes, so Newton's COM velocity is
+    ``v_com = v_c + omega x (x_com - c)`` with ``x_com`` the body's COM and ``c`` that subtree COM.
+    Bodies mapped to ``-1`` are skipped.
+    """
+    world, mjc_body = wp.tid()
+    body = mjc_body_to_newton[world, mjc_body]
+    if body < 0:
+        return
+
+    X_wb = wp.transform(xpos[world, mjc_body], quat_wxyz_to_xyzw(xquat[world, mjc_body]))
+    body_q[body] = X_wb
+
+    twist = cvel[world, mjc_body]
+    omega = wp.spatial_top(twist)
+    com = wp.transform_point(X_wb, body_com[body])
+    v_com = wp.spatial_bottom(twist) + wp.cross(omega, com - subtree_com[world, body_rootid[mjc_body]])
+    body_qd[body] = wp.spatial_vector(v_com, omega)
+
+
+@wp.kernel
 def convert_mass_matrix_from_mj_kernel(
     articulation_start: wp.array[wp.int32],
     joint_type: wp.array[wp.int32],

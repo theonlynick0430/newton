@@ -331,6 +331,79 @@ def test_first_step_publishes_without_forward(test, device, make_solver):
 # requesting state observables leaves the physics unchanged
 
 
+def _build_kinematic_model(device) -> newton.Model:
+    """Two kinematic free roots per world, one massless and one with inertia, each carrying a dynamic pendulum."""
+    world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    roots = [
+        world.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()), is_kinematic=True),
+        world.add_link(
+            xform=wp.transform(wp.vec3(1.0, 0.0, 1.0), wp.quat_identity()),
+            mass=2.0,
+            inertia=wp.mat33(np.diag([0.02, 0.03, 0.04])),
+            is_kinematic=True,
+        ),
+    ]
+    for root in roots:
+        pendulum = world.add_link(
+            com=wp.vec3(0.0, 0.02, -0.15), mass=0.5, inertia=wp.mat33(np.diag([0.004, 0.003, 0.002]))
+        )
+        joints = [
+            world.add_joint_free(root, parent=-1),
+            world.add_joint_revolute(
+                root,
+                pendulum,
+                axis=newton.Axis.X,
+                parent_xform=wp.transform(wp.vec3(0.05, 0.0, -0.1), wp.quat_identity()),
+                child_xform=wp.transform(wp.vec3(0.0, 0.0, 0.05), wp.quat_identity()),
+            ),
+        ]
+        world.add_articulation(joints)
+
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.replicate(world, WORLD_COUNT)
+    return builder.finalize(device=device)
+
+
+def test_step_leaves_body_state_of_state_out(test, device, make_solver):
+    """With state observables requested, body_q and body_qd after every step equal FK of state_out's joint state.
+
+    Covers a fixed-base arm, an off-COM free box in contact, and kinematic free roots (massless and with inertia)
+    that move with a prescribed twist and carry dynamic pendulums.
+    """
+    sim = _Sim(device, make_solver)
+    observables = sim.solver.observables(_state_kinds("MASS_MATRIX", "GENERALIZED_BIAS"))
+    for i in range(10):
+        sim.step(observables)
+        assert_body_state_matches_fk(test, sim.model, sim.state_0, f"arm and free box, step {i}: ")
+
+    model = _build_kinematic_model(device)
+    solver, pipeline = make_solver(model)
+    contacts = None if pipeline is None else pipeline.contacts()
+    control = model.control()
+    state_0, state_1 = model.state(), model.state()
+
+    # a prescribed twist on each kinematic root and a swinging pendulum
+    rng = np.random.default_rng(7)
+    joint_qd = state_0.joint_qd.numpy()
+    qd_start = model.joint_qd_start.numpy()
+    joints_per_world = model.joint_count // WORLD_COUNT
+    for w in range(WORLD_COUNT):
+        for j in range(0, joints_per_world, 2):
+            free, revolute = w * joints_per_world + j, w * joints_per_world + j + 1
+            joint_qd[qd_start[free] : qd_start[free] + 6] = rng.uniform(-0.5, 0.5, 6)
+            joint_qd[qd_start[revolute]] = rng.uniform(-2.0, 2.0)
+    state_0.joint_qd.assign(joint_qd)
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+
+    observables = solver.observables(_state_kinds("MASS_MATRIX", "GENERALIZED_BIAS"))
+    for i in range(10):
+        if pipeline is not None:
+            pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, control, contacts, DT, observables=observables)
+        state_0, state_1 = state_1, state_0
+        assert_body_state_matches_fk(test, model, state_0, f"kinematic roots, step {i}: ")
+
+
 def test_requesting_state_observables_keeps_physics(test, device, make_solver):
     """100 steps with the state kinds requested match 100 steps without them."""
     for free_body, atol in ((False, 1.0e-5), (True, 1.0e-4)):
@@ -610,6 +683,7 @@ for _solver_name, _make_solver in SOLVERS.items():
         (test_step_publishes_mass_matrix, devices, True),
         (test_step_publishes_generalized_bias, devices, True),
         (test_first_step_publishes_without_forward, devices, True),
+        (test_step_leaves_body_state_of_state_out, devices, True),
         # prints which configurations stay bitwise identical
         (test_requesting_state_observables_keeps_physics, devices, False),
         (test_captured_step_matches_eager, cuda_devices, True),

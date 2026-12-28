@@ -87,6 +87,7 @@ from .kernels import (
     build_ref_q_kernel,
     capture_actuator_dampratio_kernel,
     collect_overflow_kernel,
+    convert_body_state_from_mj_kernel,
     convert_generalized_bias_from_mj_kernel,
     convert_mass_matrix_from_mj_kernel,
     convert_mj_coords_to_warp_kernel,
@@ -806,6 +807,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     dtype=wp.int32,
                     device=model.device,
                 )
+            if kinds & _STATE_OBSERVABLES and self._mjc_body_state_map is None:
+                self._build_mjc_body_state_map()
             if (
                 observables.is_requested(self.ObservableKind.QFRC_FRICTIONLOSS)
                 and not self.use_mujoco_cpu
@@ -5344,6 +5347,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         self._mjc_forward_timestep: float | None = None
         # Joint of each Newton DOF, for publishing the mass matrix.
         self._dof_joint: wp.array[wp.int32] | None = None
+        # With state observables, body_q and body_qd come from the step1 at state_out: the Newton body of each
+        # MuJoCo body whose state is copied (-1 for none), and the articulations that FK evaluates instead.
+        self._mjc_body_state_map: wp.array2d[wp.int32] | None = None
+        self._mjc_body_state_fk_mask: wp.array[wp.bool] | None = None
 
         if self.mjw_model is not None:
             self.mjw_model.opt.run_collision_detection = use_mujoco_contacts
@@ -5645,8 +5652,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         observables.contact_f,
                         preserve_geometry=not self.mjw_model.opt.run_collision_detection,
                     )
+                # with state observables, the step1 at state_out also gives body_q and body_qd
                 self._update_newton_state(
-                    self.model, state_out, self.mjw_data, state_prev=state_in, observables=observables
+                    self.model,
+                    state_out,
+                    self.mjw_data,
+                    state_prev=state_in,
+                    observables=observables,
+                    eval_body_state=not state_observables,
                 )
                 if state_observables:
                     self._forward_mjc_state(state_out, observables)
@@ -5749,10 +5762,55 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self._forward_mjc_data()
 
     def _forward_mjc_state(self, state: State, observables: SolverBase.Observables) -> None:
-        """Run MuJoCo Warp's ``step1`` at the state a step leaves behind and publish its state observables."""
+        """Run MuJoCo Warp's ``step1`` at the state a step leaves behind, publish its state observables and write
+        ``state.body_q`` / ``state.body_qd`` from it."""
         self._restore_kinematic_mjc_coords(state)
         self._forward_mjc_data()
         self._publish_state_observables(observables)
+        self._update_body_state_from_mjc(state)
+
+    def _build_mjc_body_state_map(self) -> None:
+        """Select the bodies whose state :meth:`_update_body_state_from_mjc` copies from MuJoCo Warp.
+
+        The bodies of articulations that hold a kinematic mocap root (MuJoCo keeps those roots at rest) or a body
+        without a MuJoCo counterpart are left to forward kinematics; bodies outside articulations, which forward
+        kinematics does not write, are skipped.
+        """
+        model = self.model
+        body_map = self.mjc_body_to_newton.numpy()
+        joint_child, joint_articulation = model.joint_child.numpy(), model.joint_articulation.numpy()
+        body_articulation = np.full(model.body_count, -1, dtype=np.int64)
+        body_articulation[joint_child] = joint_articulation
+
+        fk = np.zeros(model.articulation_count, dtype=bool)
+        mapped = np.zeros(model.body_count, dtype=bool)
+        mapped[body_map[body_map >= 0]] = True
+        uncovered = (body_articulation >= 0) & ~mapped
+        mocap_roots = self._kinematic_mocap_root_bodies
+        if mocap_roots is not None:
+            uncovered |= mocap_roots & (body_articulation >= 0)
+        fk[body_articulation[uncovered]] = True
+
+        valid = body_map >= 0
+        copied = valid.copy()
+        copied[valid] = (body_articulation[body_map[valid]] >= 0) & ~fk[body_articulation[body_map[valid]]]
+        self._mjc_body_state_map = wp.array(np.where(copied, body_map, -1), dtype=wp.int32, device=model.device)
+        self._mjc_body_state_fk_mask = wp.array(fk, dtype=wp.bool, device=model.device) if fk.any() else None
+
+    def _update_body_state_from_mjc(self, state: State) -> None:
+        """Write ``state.body_q`` / ``state.body_qd`` from the current ``step1`` instead of evaluating FK again."""
+        if self._mjc_body_state_map is None:
+            self._build_mjc_body_state_map()
+        model, m, d = self.model, self.mjw_model, self.mjw_data
+        wp.launch(
+            convert_body_state_from_mj_kernel,
+            dim=self._mjc_body_state_map.shape,
+            inputs=[self._mjc_body_state_map, m.body_rootid, model.body_com, d.xpos, d.xquat, d.subtree_com, d.cvel],
+            outputs=[state.body_q, state.body_qd],
+            device=model.device,
+        )
+        if self._mjc_body_state_fk_mask is not None:
+            eval_fk(model, state.joint_q, state.joint_qd, state, mask=self._mjc_body_state_fk_mask)
 
     def _forward_mjc_data(self) -> None:
         """Run MuJoCo Warp's position and velocity stage (``step1``) at MuJoCo's coordinates."""
@@ -7186,6 +7244,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         mj_data: MjWarpData | MjData,
         state_prev: State,
         observables: SolverBase.Observables | None = None,
+        eval_body_state: bool = True,
     ):
         """Update a Newton state from MuJoCo coordinates and kinematics.
 
@@ -7197,6 +7256,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 velocities are copied from this state because MuJoCo does not
                 independently integrate those DOFs.
             observables: Optional solver observable arrays to populate.
+            eval_body_state: Evaluate ``body_q`` and ``body_qd`` by forward kinematics. A split step passes
+                ``False`` and writes them from the ``step1`` it runs at ``state`` afterwards.
         """
         is_mjwarp = SolverMuJoCo._data_is_mjwarp(mj_data)
         single_world_template = False
@@ -7258,7 +7319,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 device=model.device,
             )
 
-        eval_fk(model, state.joint_q, state.joint_qd, state)
+        if eval_body_state:
+            eval_fk(model, state.joint_q, state.joint_qd, state)
 
         if is_mjwarp:
             self._update_body_observables(model, state, mj_data, observables)
