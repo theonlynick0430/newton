@@ -66,6 +66,7 @@ from ._src.sim import (  # noqa: E402
     Model,
     ModelBuilder,
     ModelFlags,
+    PointPath,
     Rod,
     ShapeFrictionMode,
     State,
@@ -73,6 +74,7 @@ from ._src.sim import (  # noqa: E402
     TendonGuide,
     TendonGuideFlags,
     TendonGuideType,
+    eval_coriolis_matrix,
     eval_fk,
     eval_ik,
     eval_inverse_dynamics_force,
@@ -80,7 +82,10 @@ from ._src.sim import (  # noqa: E402
     eval_jacobian,
     eval_mass_matrix,
     eval_mimic,
+    eval_point_jacobian,
     eval_rigid_contact_kinematics,
+    point_jacobian_func,
+    point_path,
 )
 
 __all__ += [
@@ -95,6 +100,7 @@ __all__ += [
     "Model",
     "ModelBuilder",
     "ModelFlags",
+    "PointPath",
     "Rod",
     "ShapeFrictionMode",
     "State",
@@ -102,6 +108,7 @@ __all__ += [
     "TendonGuide",
     "TendonGuideFlags",
     "TendonGuideType",
+    "eval_coriolis_matrix",
     "eval_fk",
     "eval_ik",
     "eval_inverse_dynamics_force",
@@ -109,7 +116,10 @@ __all__ += [
     "eval_jacobian",
     "eval_mass_matrix",
     "eval_mimic",
+    "eval_point_jacobian",
     "eval_rigid_contact_kinematics",
+    "point_jacobian_func",
+    "point_path",
 ]
 
 # ==================================================================================

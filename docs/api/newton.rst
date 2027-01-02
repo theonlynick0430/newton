@@ -47,6 +47,7 @@ newton
    NewtonDeprecationWarning
    NewtonWarning
    ParticleFlags
+   PointPath
    Rod
    SDF
    ShapeFlags
@@ -65,6 +66,7 @@ newton
    :signatures: long
 
    AxisType
+   eval_coriolis_matrix
    eval_fk
    eval_ik
    eval_inverse_dynamics_force
@@ -72,8 +74,11 @@ newton
    eval_jacobian
    eval_mass_matrix
    eval_mimic
+   eval_point_jacobian
    eval_rigid_contact_kinematics
    intersect_ray
+   point_jacobian_func
+   point_path
 
 .. rubric:: Constants
 

@@ -2141,3 +2141,294 @@ def _eval_mass_matrix(
     )
 
     return H
+
+
+@wp.kernel(enable_backward=False)
+def eval_articulation_body_velocity(
+    joint_articulation: wp.array[wp.int32],
+    articulation_start: wp.array[int],
+    articulation_mask: wp.array[bool],
+    joint_type: wp.array[int],
+    joint_child: wp.array[int],
+    joint_ancestor: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_qd: wp.array[float],
+    body_q: wp.array[wp.transform],
+    joint_S_s: wp.array[wp.spatial_vector],
+    # outputs
+    joint_S_dot_s: wp.array[wp.spatial_vector],
+    body_v_s: wp.array[wp.spatial_vector],
+):
+    """Spatial velocity of each joint's child body and the rate of the joint's motion subspace, one thread per joint.
+
+    Both are taken about the articulation's root body origin in world-aligned axes, with velocities from
+    ``joint_qd``. A motion-subspace column ``S`` moves with the frame ``B`` that carries it: the parent body,
+    moved by the joint's preceding columns where those carry it (all of them for D6, the translational ones
+    for FREE, DISTANCE and ROD). Its rate is ``S_dot = V_B x S``, the spatial motion cross product.
+    """
+    j = wp.tid()
+    art_idx = joint_articulation[j]
+    if art_idx < 0:
+        return
+    if articulation_mask:
+        if not articulation_mask[art_idx]:
+            return
+
+    origin = wp.transform_get_translation(body_q[joint_child[articulation_start[art_idx]]])
+
+    # parent velocity: the sum of the ancestors' columns
+    v = wp.spatial_vector()
+    a = joint_ancestor[j]
+    while a != -1:
+        for k in range(joint_qd_start[a], joint_qd_start[a + 1]):
+            S = joint_S_s[k]
+            v += wp.spatial_vector(velocity_at_point(S, origin), wp.spatial_bottom(S)) * joint_qd[k]
+        a = joint_ancestor[a]
+
+    jtype = joint_type[j]
+    carried = jtype == JointType.FREE or jtype == JointType.DISTANCE or jtype == JointType.ROD
+    v_B = v
+    qd_start = joint_qd_start[j]
+    for k in range(qd_start, joint_qd_start[j + 1]):
+        S = joint_S_s[k]
+        S = wp.spatial_vector(velocity_at_point(S, origin), wp.spatial_bottom(S))
+        w_B = wp.spatial_bottom(v_B)
+        joint_S_dot_s[k] = wp.spatial_vector(
+            wp.cross(w_B, wp.spatial_top(S)) + wp.cross(wp.spatial_top(v_B), wp.spatial_bottom(S)),
+            wp.cross(w_B, wp.spatial_bottom(S)),
+        )
+        v_k = S * joint_qd[k]
+        if jtype == JointType.D6 or (carried and k < qd_start + 3):
+            v_B += v_k
+        v += v_k
+    body_v_s[joint_child[j]] = v
+
+
+@wp.kernel(enable_backward=False)
+def eval_articulation_coriolis_matrix(
+    articulation_start: wp.array[int],
+    articulation_end: wp.array[int],
+    articulation_mask: wp.array[bool],
+    joint_child: wp.array[int],
+    joint_ancestor: wp.array[int],
+    joint_qd_start: wp.array[int],
+    body_q: wp.array[wp.transform],
+    body_com: wp.array[wp.vec3],
+    body_mass: wp.array[float],
+    body_inertia: wp.array[wp.mat33],
+    joint_S_s: wp.array[wp.spatial_vector],
+    joint_S_dot_s: wp.array[wp.spatial_vector],
+    body_v_s: wp.array[wp.spatial_vector],
+    # outputs
+    C: wp.array3d[float],
+):
+    """Fill one column of the Coriolis matrix from sums over the subtree of the column's joint.
+
+    One thread per (articulation, column c). In spatial coordinates about the root body origin,
+    :func:`eval_coriolis_matrix` reads ``C = sum_b J_b^T (I_b J_dot_b + B_b J_b)``, where the columns of the
+    body Jacobian ``J_b`` are the motion-subspace columns ``S`` of the body's ancestor DOFs and ``I_b`` is the
+    spatial inertia. So entries between c and a DOF r of joint ``j`` (owning c) or an ancestor are
+
+        C[r, c] = S_r^T F,   F = sum_{b in subtree(j)} I_b S_dot_c + B_b S_c,
+        C[c, r] = G1^T S_dot_r + G2^T S_r,   G1 = sum I_b S_c,   G2 = sum B_b^T S_c.
+
+    For a body of mass m, COM ``x`` from the origin with velocity ``x_dot``, world inertia ``I`` about the
+    COM and angular velocity ``w``: ``B_b = [[0, -m [x_dot]x], [0, -m [x]x [x_dot]x + B_w]]`` with the
+    symmetrized gyroscopic term ``B_w = ([w]x I - I [w]x - [I w]x) / 2``. Entries between different branches
+    stay zero. Each entry pair is written by one thread, as in the mass-matrix CRBA kernel.
+    """
+    art_idx, col = wp.tid()
+    if articulation_mask:
+        if not articulation_mask[art_idx]:
+            return
+
+    joint_start = articulation_start[art_idx]
+    joint_end = articulation_end[art_idx]
+    articulation_dof_start = joint_qd_start[joint_start]
+    if col >= joint_qd_start[joint_end] - articulation_dof_start:
+        return
+
+    dof_c = articulation_dof_start + col
+    j = joint_start
+    while joint_qd_start[j + 1] <= dof_c:
+        j += 1
+
+    origin = wp.transform_get_translation(body_q[joint_child[joint_start]])
+    S = joint_S_s[dof_c]
+    s = velocity_at_point(S, origin)
+    sigma = wp.spatial_bottom(S)
+    S_dot = joint_S_dot_s[dof_c]
+    a = wp.spatial_top(S_dot)
+    alpha = wp.spatial_bottom(S_dot)
+
+    F = wp.spatial_vector()
+    G1 = wp.spatial_vector()
+    G2 = wp.vec3()
+    for k in range(joint_start, joint_end):
+        # bodies in the subtree of joint j
+        ancestor = k
+        while ancestor != -1 and ancestor != j:
+            ancestor = joint_ancestor[ancestor]
+        if ancestor == j:
+            b = joint_child[k]
+            X_wb = body_q[b]
+            m = body_mass[b]
+            x = wp.transform_point(X_wb, body_com[b]) - origin
+            R = wp.quat_to_matrix(wp.transform_get_rotation(X_wb))
+            I = R * body_inertia[b] * wp.transpose(R)
+            v = body_v_s[b]
+            w = wp.spatial_bottom(v)
+            x_dot = wp.spatial_top(v) + wp.cross(w, x)
+
+            # B_w sigma and B_w^T sigma differ in the sign of the [I w]x term
+            I_sigma = I * sigma
+            gyro = 0.5 * (wp.cross(w, I_sigma) - I * wp.cross(w, sigma))
+            gyro_sym = 0.5 * wp.cross(I * w, sigma)
+            f = m * (a + wp.cross(alpha, x) + wp.cross(sigma, x_dot))
+            F += wp.spatial_vector(f, wp.cross(x, f) + I * alpha + gyro - gyro_sym)
+            g = m * (s + wp.cross(sigma, x))
+            G1 += wp.spatial_vector(g, wp.cross(x, g) + I_sigma)
+            G2 += wp.cross(x_dot, g) + gyro + gyro_sym
+
+    ancestor = j
+    while ancestor != -1:
+        for dof_r in range(joint_qd_start[ancestor], joint_qd_start[ancestor + 1]):
+            row = dof_r - articulation_dof_start
+            S = joint_S_s[dof_r]
+            S_r = wp.spatial_vector(velocity_at_point(S, origin), wp.spatial_bottom(S))
+            C[art_idx, row, col] = wp.dot(S_r, F)
+            if ancestor != j:
+                C[art_idx, col, row] = wp.dot(G1, joint_S_dot_s[dof_r]) + wp.dot(G2, wp.spatial_bottom(S))
+        ancestor = joint_ancestor[ancestor]
+
+
+def eval_coriolis_matrix(
+    model: Model,
+    state: State,
+    C: wp.array | None = None,
+    mask: wp.array[bool] | None = None,
+) -> wp.array | None:
+    """Evaluate the Coriolis matrix of articulations.
+
+    Computes the matrix :math:`C(q, \\dot{q})` of the manipulator equation
+    :math:`\\tau = M(q)\\,\\ddot{q} + C(q, \\dot{q})\\,\\dot{q} + g(q)`, in the layout, DOF order and masking of
+    :func:`~newton.eval_mass_matrix`. With the world-frame Jacobians :math:`J_{v,b}` of each body's COM velocity
+    and :math:`J_{\\omega,b}` of its angular velocity :math:`\\omega_b`, mass :math:`m_b` and rotational inertia
+    :math:`I_b` about the COM in world axes,
+
+    .. math::
+
+       C = \\sum_b m_b\\, J_{v,b}^T \\dot{J}_{v,b} + J_{\\omega,b}^T \\left(I_b \\dot{J}_{\\omega,b} + B_b J_{\\omega,b}\\right),
+       \\quad
+       B_b = \\tfrac12 \\left([\\omega_b]_\\times I_b - I_b [\\omega_b]_\\times - [I_b \\omega_b]_\\times\\right).
+
+    :math:`C\\,\\dot{q}` is the ``coriolis_force`` of :func:`~newton.eval_inverse_dynamics_passive`, and
+    :math:`\\dot{M} - 2C` is skew-symmetric. For chains of one-DOF joints, :math:`C` is the Christoffel-symbol
+    matrix :math:`C_{ij} = \\sum_k \\tfrac12 (\\partial_k M_{ij} + \\partial_j M_{ik} - \\partial_i M_{jk})\\,\\dot{q}_k`.
+    :attr:`~newton.Model.joint_armature` does not enter. Body masses, COMs and inertias are read from the model
+    at call time.
+
+    Poses come from ``state.body_q``, which must be consistent with ``state.joint_q`` (see
+    :func:`~newton.eval_fk`), and velocities from ``state.joint_qd``. Every joint type of
+    :func:`~newton.eval_mass_matrix` is supported. As in the mass matrix, the rows of a
+    :attr:`~newton.JointType.FREE` or :attr:`~newton.JointType.DISTANCE` joint are in the joint's parent frame,
+    whereas ``coriolis_force`` uses the world-frame convention of :attr:`~newton.Control.joint_f`: compare them
+    after the row rotation :func:`~newton.eval_inverse_dynamics_force` applies. The two agree without it when
+    that frame is world-aligned, as for a root joint with identity :attr:`~newton.Model.joint_X_p`.
+
+    .. experimental::
+
+    Args:
+        model: The model containing articulation definitions.
+        state: The state providing ``body_q``, ``joint_q`` and ``joint_qd``.
+        C: Optional output Coriolis matrix, shape (articulation_count, max_dofs, max_dofs), dtype float.
+           Entry units depend on the row and column DOF types: [kg/s] for two translational DOFs,
+           [kg·m/s] for mixed translational/rotational DOFs, and [kg·m²/s] for two rotational DOFs.
+           If None, allocates internally.
+        mask: Optional one-dimensional mask of shape (articulation_count,) selecting which articulations to
+              compute. Entries of unselected articulations are zero. If None, computes all articulations.
+
+    Returns:
+        The Coriolis matrix array C, or None if the model has no articulations.
+
+    Raises:
+        ValueError: If ``C`` or ``mask`` has an unexpected shape.
+    """
+    if model.articulation_count == 0:
+        return None
+
+    max_dofs = model.max_dofs_per_articulation
+    expected_shape = (model.articulation_count, max_dofs, max_dofs)
+    if C is None:
+        C = wp.empty(expected_shape, dtype=float, device=model.device)
+    elif C.shape != expected_shape:
+        raise ValueError(f"C has shape {C.shape}, expected {expected_shape}.")
+    if mask is not None and mask.shape != (model.articulation_count,):
+        raise ValueError(f"mask has shape {mask.shape}, expected {(model.articulation_count,)}.")
+
+    C.zero_()
+    joint_S_s = wp.empty(model.joint_dof_count, dtype=wp.spatial_vector, device=model.device)
+    joint_S_dot_s = wp.empty(model.joint_dof_count, dtype=wp.spatial_vector, device=model.device)
+    body_v_s = wp.empty(model.body_count, dtype=wp.spatial_vector, device=model.device)
+
+    wp.launch(
+        kernel=eval_articulation_motion_subspace,
+        dim=model.joint_count,
+        inputs=[
+            model.joint_articulation,
+            mask,
+            model.joint_type,
+            model.joint_parent,
+            model.joint_child,
+            model.joint_q_start,
+            model.joint_qd_start,
+            model.joint_X_p,
+            model.joint_axis,
+            state.joint_q,
+            model.joint_dof_dim,
+            state.body_q,
+            model.body_com,
+        ],
+        outputs=[joint_S_s],
+        device=model.device,
+    )
+    wp.launch(
+        kernel=eval_articulation_body_velocity,
+        dim=model.joint_count,
+        inputs=[
+            model.joint_articulation,
+            model.articulation_start,
+            mask,
+            model.joint_type,
+            model.joint_child,
+            model.joint_ancestor,
+            model.joint_qd_start,
+            state.joint_qd,
+            state.body_q,
+            joint_S_s,
+        ],
+        outputs=[joint_S_dot_s, body_v_s],
+        device=model.device,
+    )
+    wp.launch(
+        kernel=eval_articulation_coriolis_matrix,
+        dim=(model.articulation_count, max_dofs),
+        inputs=[
+            model.articulation_start,
+            model.articulation_end,
+            mask,
+            model.joint_child,
+            model.joint_ancestor,
+            model.joint_qd_start,
+            state.body_q,
+            model.body_com,
+            model.body_mass,
+            model.body_inertia,
+            joint_S_s,
+            joint_S_dot_s,
+            body_v_s,
+        ],
+        outputs=[C],
+        device=model.device,
+    )
+    return C

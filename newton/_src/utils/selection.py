@@ -22,6 +22,7 @@ from ..sim import (
     JointType,
     Model,
     State,
+    eval_coriolis_matrix,
     eval_fk,
     eval_inverse_dynamics_force,
     eval_inverse_dynamics_passive,
@@ -2351,6 +2352,27 @@ class ArticulationView:
             mask=articulation_mask,
             include_armature=include_armature,
         )
+
+    def eval_coriolis_matrix(self, state: State, C=None, mask=None):
+        """Evaluate the Coriolis matrix for articulations in this view.
+
+        Computes :math:`C(q, \\dot{q})` of the manipulator equation in the layout of
+        :meth:`eval_mass_matrix`; entries of articulations outside the selection are zero. See
+        :func:`~newton.eval_coriolis_matrix`.
+
+        .. experimental::
+
+        Args:
+            state: The state providing ``body_q``, ``joint_q`` and ``joint_qd``.
+            C: Optional output array for the Coriolis matrix, shape (articulation_count, max_dofs, max_dofs).
+               If None, allocates internally.
+            mask: Optional mask of articulations in this ArticulationView (all by default).
+
+        Returns:
+            The Coriolis matrix array C, or None if the model has no articulations.
+        """
+        articulation_mask = self.get_model_articulation_mask(mask=mask)
+        return eval_coriolis_matrix(self.model, state, C, mask=articulation_mask)
 
     def eval_inverse_dynamics_passive(
         self,
