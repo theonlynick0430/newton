@@ -523,7 +523,7 @@ def test_point_jacobian_func_in_captured_kernel(test, device):
         )
 
     launch()
-    before = [x.numpy() for x in outputs]
+    before = [x.numpy().copy() for x in outputs]
     if wp.get_device(device).is_cuda:
         with wp.ScopedCapture(device=device) as capture:
             launch()
