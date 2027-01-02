@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from .articulation import (
+    eval_coriolis_matrix,
     eval_fk,
     eval_ik,
     eval_inverse_dynamics_force,
@@ -51,6 +52,7 @@ __all__ = [
     "TendonGuide",
     "TendonGuideFlags",
     "TendonGuideType",
+    "eval_coriolis_matrix",
     "eval_fk",
     "eval_ik",
     "eval_inverse_dynamics_force",

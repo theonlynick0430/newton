@@ -66,6 +66,7 @@ newton
    :signatures: long
 
    AxisType
+   eval_coriolis_matrix
    eval_fk
    eval_ik
    eval_inverse_dynamics_force

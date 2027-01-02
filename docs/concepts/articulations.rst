@@ -1151,6 +1151,17 @@ Pass only the output arrays you need. For example, supplying
 ``gravity_force=`` and ``coriolis_force=`` while leaving ``mass_matrix=None``
 skips the mass-matrix Jacobian pass.
 
+:func:`newton.eval_coriolis_matrix` evaluates the matrix :math:`C(q, \dot{q})`
+itself, in the layout of the mass matrix. Its product with :math:`\dot{q}` is
+the Coriolis force, :math:`\dot{M} - 2C` is skew-symmetric, and for chains of
+one-DOF joints it is the Christoffel-symbol matrix. As in the mass matrix, the
+rows of ``FREE`` and ``DISTANCE`` joints are in the joint's parent frame.
+
+.. testcode:: articulation-view
+
+    C = newton.eval_coriolis_matrix(model, state)
+    assert C.shape == mass_matrix.shape
+
 Restricting evaluation with the selection API
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
