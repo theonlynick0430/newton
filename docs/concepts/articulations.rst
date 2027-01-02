@@ -999,6 +999,68 @@ rotated back into the joint parent frame.
    :noindex:
 
 
+.. _Point Kinematics:
+
+Point Kinematics
+----------------
+
+:func:`newton.eval_jacobian` evaluates the Jacobian of every link at its COM. For points on bodies, such as a
+tool center point, :func:`newton.point_path` records each point's joint path from its articulation root and the
+DOFs that form its Jacobian's columns, and :func:`newton.eval_point_jacobian` evaluates the point's Jacobian
+:math:`J` with rows ``[linear; angular]`` in world axes at the point, optionally its time derivative
+:math:`\dot{J}` and the bias acceleration :math:`\dot{J}\,\dot{q}`, the point's acceleration at zero joint
+acceleration. Velocities are read from :attr:`State.joint_qd`, and every joint type of the articulation
+kinematics is supported.
+
+.. testcode:: articulation-view
+
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+
+    # a point on each robot's tip link, with the robot's DOFs as Jacobian columns
+    path = newton.point_path(model, [1, 3])
+    offset = wp.array([wp.vec3(0.5, 0.0, 0.0)] * 2, dtype=wp.vec3, device=model.device)
+    jdot_qd = wp.empty(2, dtype=wp.spatial_vector, device=model.device)
+    J = newton.eval_point_jacobian(model, state, path, offset, jdot_qd=jdot_qd)
+    assert J.shape == (2, 6, 7)
+
+:func:`newton.point_jacobian_func` returns the same computation as a Warp function, so a kernel, such as a
+controller's, can fuse it with its own math without another launch:
+
+.. testcode:: articulation-view
+
+    point_jacobian = newton.point_jacobian_func(path.column_count)
+    vec7 = wp.types.vector(length=7, dtype=float)
+
+    @wp.kernel
+    def point_speed(
+        path: newton.PointPath,
+        body_q: wp.array[wp.transform],
+        joint_q: wp.array[float],
+        joint_qd: wp.array[float],
+        offset: wp.array[wp.vec3],
+        robot_qd: wp.array2d[float],
+        speed: wp.array[float],
+    ):
+        i = wp.tid()
+        J, jdot_qd = point_jacobian(path, i, body_q, joint_q, joint_qd, offset[i])
+        qd = vec7()
+        for k in range(7):
+            qd[k] = robot_qd[i, k]
+        v = J * qd
+        speed[i] = wp.length(wp.vec3(v[0], v[1], v[2]))
+
+
+    robot_qd = state.joint_qd.reshape((2, 7))
+    speed = wp.empty(2, dtype=float, device=model.device)
+    wp.launch(
+        point_speed,
+        dim=2,
+        inputs=[path, state.body_q, state.joint_q, state.joint_qd, offset, robot_qd],
+        outputs=[speed],
+        device=model.device,
+    )
+
+
 .. _Inverse Dynamics:
 
 Inverse Dynamics

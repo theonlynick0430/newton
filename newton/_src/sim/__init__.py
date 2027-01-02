@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-from .articulation import eval_fk, eval_ik, eval_inverse_dynamics_force, eval_jacobian, eval_mass_matrix
+from .articulation import (
+    eval_fk,
+    eval_ik,
+    eval_inverse_dynamics_force,
+    eval_jacobian,
+    eval_mass_matrix,
+)
 from .builder import ModelBuilder
 from .camera import CameraLensType
 from .collide import CollisionPipeline
@@ -20,6 +26,7 @@ from .enums import (
 from .inverse_dynamics import eval_inverse_dynamics_passive
 from .joint_mimic import eval_mimic
 from .model import Model
+from .point_kinematics import PointPath, eval_point_jacobian, point_jacobian_func, point_path
 from .rod import Rod
 from .state import State
 from .tendon import TendonGuide, TendonGuideFlags, TendonGuideType
@@ -36,6 +43,7 @@ __all__ = [
     "Model",
     "ModelBuilder",
     "ModelFlags",
+    "PointPath",
     "Rod",
     "ShapeFrictionMode",
     "State",
@@ -50,5 +58,8 @@ __all__ = [
     "eval_jacobian",
     "eval_mass_matrix",
     "eval_mimic",
+    "eval_point_jacobian",
     "eval_rigid_contact_kinematics",
+    "point_jacobian_func",
+    "point_path",
 ]
